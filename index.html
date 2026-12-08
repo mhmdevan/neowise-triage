@@ -8,28 +8,105 @@
     body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
     textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
     button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    dd { margin: 0 0 1rem; }
+    #draft { white-space: pre-wrap; overflow-wrap: anywhere; }
   </style>
 </head>
 <body>
   <h1>Входящие заявки</h1>
   <form>
     <label for="message">Текст заявки</label>
-    <textarea id="message" rows="4"></textarea>
+    <textarea id="message" rows="4" aria-describedby="triage-status"></textarea>
     <button type="submit">Разобрать заявку</button>
   </form>
-  <pre id="result" aria-live="polite"></pre>
+  <p id="triage-status" role="status"></p>
+  <dl id="result" hidden>
+    <dt>Тема</dt>
+    <dd id="topic"></dd>
+    <dt>Черновик ответа</dt>
+    <dd id="draft"></dd>
+  </dl>
   <script type="module">
+    const REQUEST_TIMEOUT_MS = 3_000;
+    const topicLabels = new Map([
+      ["delivery", "Доставка"],
+      ["pricing", "Цена"],
+      ["other", "Другое"],
+    ]);
+    const manualReview = "Автоматический разбор недоступен. Определите тему и подготовьте ответ вручную.";
+
     const form = document.querySelector("form");
+    const message = document.querySelector("#message");
+    const status = document.querySelector("#triage-status");
     const result = document.querySelector("#result");
+    const topic = document.querySelector("#topic");
+    const draft = document.querySelector("#draft");
+    let activeRequest = null;
+
+    function clearTriage() {
+      activeRequest?.abort();
+      activeRequest = null;
+      message.removeAttribute("aria-invalid");
+      status.textContent = "";
+      topic.textContent = "";
+      draft.textContent = "";
+      result.hidden = true;
+    }
+
+    function showInvalidInput() {
+      message.setAttribute("aria-invalid", "true");
+      status.textContent = "Введите текст заявки.";
+      message.focus();
+    }
+
+    message.addEventListener("input", clearTriage);
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      clearTriage();
+      const text = message.value.trim();
+      if (!text) {
+        showInvalidInput();
+        return;
+      }
+
+      const request = new AbortController();
+      activeRequest = request;
+      status.textContent = "Разбираем заявку…";
+      const timer = setTimeout(() => request.abort(), REQUEST_TIMEOUT_MS);
+
+      try {
+        const reply = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+          signal: request.signal,
+        });
+        const data = await reply.json();
+        if (activeRequest !== request) return;
+
+        if (reply.status === 400 && data?.status === "invalid_input") {
+          showInvalidInput();
+          return;
+        }
+
+        const label = topicLabels.get(data?.topic);
+        if (!reply.ok || data?.status !== "ready" || !label
+            || typeof data.draft !== "string" || !data.draft.trim()) {
+          status.textContent = manualReview;
+          return;
+        }
+
+        topic.textContent = label;
+        draft.textContent = data.draft;
+        result.hidden = false;
+        status.textContent = "Проверьте черновик перед отправкой.";
+      } catch {
+        if (activeRequest === request) status.textContent = manualReview;
+      } finally {
+        clearTimeout(timer);
+        if (activeRequest === request) activeRequest = null;
+      }
     });
   </script>
 </body>
